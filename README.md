@@ -155,6 +155,35 @@ cwd: (/^[A-Za-z]:[\\/]$/.test(process.cwd()) ? process.env.DSH_HOME ?? process.c
 
 ---
 
+## 七、追加修复（同日）：消息发送经常失败
+
+### 症状
+在 GUI 里发消息经常失败，尤其重启后第一次发送。
+
+### 排查
+- 发送链路：`session.prompt` → 目标会话未挂载时先恢复（加载日志 + 挂载 preset）→ 插入 inbox。
+- 实测恢复一个老会话要 **68.5 秒**（客户端早超时了），即使 1KB 的小会话也 >90s 卡死。
+- 分解：新建 `cordis` preset 会话稳定 **37-40 秒**（CPU 仅 12%，纯等待）；`standard` 4s、`pi-ptc` 7s。
+- 根因：默认 preset 是 `cordis`，其 `tool-cordis` 行在**挂载时急切构建整个宿主的 inspect 目录**（`hostInspectProviders(ctx)` 遍历全部服务/事件/内置项并注册 provider）——每次挂载约 37 秒。会话恢复 = 挂载 + 加载日志 + agent 装配，叠加到 68s+。
+- 会话 preset 分布：26 个存了 cordis、23 个无记录（走默认= cordis），其余 code/pi/standard 等。
+
+### 修复
+```yaml
+# C:\Users\elohi\.dsh\settings.yaml
+agent-presets:
+  default: standard   # 原为 cordis
+```
+settings.yaml 热加载，无需重启。默认 preset 换成 `standard` 后：
+- 新会话创建：38.7s → 约 11.6s（standard 挂载 ~4s，余量是 workspace 装配）；
+- 无 preset 记录的会话恢复：68.5s → 秒级到十几秒（日志越大越慢，属固有成本）；
+- 发送验证：`session.prompt` 602ms 接受。
+
+> 注：26 个**已存 cordis** 的会话仍走 cordis（37s），可在 GUI 预设选择器里单独切换；需要自我修改能力的会话才需要 cordis。
+
+
+
+---
+
 ## 仓库内容
 
 ```
