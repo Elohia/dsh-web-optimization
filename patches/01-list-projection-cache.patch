@@ -1,0 +1,10 @@
+--- a/F:\dsh-home\profiles\node_modules\@deepseek-ai\dsh-host-apiproxy\lib\index.js
++++ b/F:\dsh-home\profiles\node_modules\@deepseek-ai\dsh-host-apiproxy\lib\index.js
+@@ -1443,7 +1443,8 @@ function listProjectionsFor(ctx, meta, session) {
+ 	try {
+-		const block = session !== void 0 ? ctx.get("sessionProjections")?.snapshot(session) : ctx.get("sessionProjectionCache")?.cachedSnapshot(meta);
++		const cache = ctx.get("sessionProjectionCache");
++		const block = cache?.cachedSnapshot(meta) ?? (session !== void 0 ? ctx.get("sessionProjections")?.snapshot(session) : void 0);
+ 		return block !== void 0 && Object.keys(block.values).length > 0 ? block : void 0;
+ 	} catch (error) {
+ 		ctx.logger.warn(`session.list: projection column for "${meta.id}" failed (serving the row without it): ${String(error)}`);

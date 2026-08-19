@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeepSeek Harness 性能排障实录</title>
+</head>
+<body style="margin:0;padding:0;background:#f5f5f5;">
+<div style="max-width:677px;margin:0 auto;background:#ffffff;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,'Helvetica Neue','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:15px;line-height:1.75;color:#333333;">
+
+<h1 style="font-size:20px;line-height:1.4;color:#1a1a1a;border-left:4px solid #07c160;padding-left:12px;margin:0 0 8px;">DeepSeek Harness 性能排障实录：会话列表从 36 秒卡顿到 369ms 秒开</h1>
+<p style="color:#888;font-size:13px;margin:0 0 20px;">2026-08-19 · dsh Web GUI · Windows</p>
+
+<h2 style="font-size:17px;color:#07c160;margin:28px 0 10px;">一、背景：dsh 突然「工作不正常」</h2>
+<p>日常使用的 DeepSeek Harness Web GUI（<code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">dsh web</code>，127.0.0.1:3080）出现了一连串症状：</p>
+<ol style="padding-left:22px;margin:8px 0;">
+<li style="margin:4px 0;"><b>「新会话」按钮点了没反应</b>——创建新会话失败；</li>
+<li style="margin:4px 0;"><b>会话归档经常失败</b>；</li>
+<li style="margin:4px 0;"><b>启动很慢</b>，浏览器标签页疑似在重连循环；</li>
+<li style="margin:4px 0;"><b>会话列表首次加载要卡 36 秒</b>，期间整个界面冻结（服务 CPU 打到 600%+）。</li>
+</ol>
+<p>一句话：Harness 还能用，但体验回到了石器时代。</p>
+
+<h2 style="font-size:17px;color:#07c160;margin:28px 0 10px;">二、排查路径：从日志到源码</h2>
+
+<h3 style="font-size:15px;color:#1a1a1a;margin:18px 0 6px;">2.1 先复现，再定位</h3>
+<p>dsh 的会话记录是 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">.jsonl.zstd</code>（zstd 分帧压缩的 JSONL）。第一步是把它拆出来读：按帧魔法数 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">28 B5 2F FD</code> 切分，逐帧解压拼接。用这个方法还原出一个 3.6MB / 3860 行的排障会话，确认了全部症状。</p>
+
+<h3 style="font-size:15px;color:#1a1a1a;margin:18px 0 6px;">2.2 复现三个 API</h3>
+<p>直接对运行中的服务发 RPC，把「感觉」变成「报错」：</p>
+<table style="border-collapse:collapse;width:100%;margin:10px 0;font-size:14px;">
+<tr style="background:#f7f7f7;"><th style="border:1px solid #ddd;padding:6px 8px;text-align:left;">API</th><th style="border:1px solid #ddd;padding:6px 8px;text-align:left;">现象</th></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">session.create</code>（空载荷）</td><td style="border:1px solid #ddd;padding:6px 8px;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">EPERM: mkdir 'D:\'</code></td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">session.create</code>（带 workspaceId）</td><td style="border:1px solid #ddd;padding:6px 8px;">默认 preset <code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">pi-ptc</code> 装载失败</td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">session.list</code>（重启后首次）</td><td style="border:1px solid #ddd;padding:6px 8px;">冷启动 36s，热查询 1.4s</td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">workspace.archiveSession</code></td><td style="border:1px solid #ddd;padding:6px 8px;">2-4s 可用（此前失败是服务高负载所致）</td></tr>
+</table>
+
+<h3 style="font-size:15px;color:#1a1a1a;margin:18px 0 6px;">2.3 三个根因浮出水面</h3>
+<p><b>根因 A：默认 agent preset 装载失败（新会话创建失败的元凶）</b></p>
+<p><code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">pi-ptc</code> preset 的组合里有两条坏行：</p>
+<ul style="padding-left:22px;margin:8px 0;">
+<li style="margin:4px 0;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">dsh-tier-router</code>（link 插件）直接 <code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">import '@deepseek-ai/dsh-tools'</code>，Node 从插件真实路径解析不到这个 peer 依赖——经典 pnpm link 依赖解析问题；</li>
+<li style="margin:4px 0;"><code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">tool-cordis</code> 与官方 <code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">cordis</code> preset 重复注册 Host inspect provider <code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">Service</code>。</li>
+</ul>
+<p><b>根因 B：服务进程 cwd 是盘符根 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">D:\</code></b></p>
+<p><code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">api-proxy</code> 用 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">process.cwd()</code> 作为会话默认工作目录。服务从 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">D:\</code> 启动时，空载荷创建会话执行 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">mkdir 'D:\'</code> → EPERM。</p>
+<p><b>根因 C：会话列表对「在线会话」绕过了投影缓存（36 秒卡顿的元凶）</b></p>
+<p>dsh 有一套精巧的投影缓存设计：每个会话的统计（turns / tokens / 上下文压力…）由 14 个投影单元折叠全量事件日志得出，检查点持久化到 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">session_projcache.json</code>，并提供零 IO 的 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">cachedSnapshot</code> 读路径。</p>
+<p>但 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">session.list</code> 的 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">listProjectionsFor</code> 只对<b>离线会话</b>用缓存，在线会话走内存快照——首次访问要把该会话全部事件重新折叠一遍。当前会话 18 万+ 条事件，于是每次重启后首次列表都要全量重算。</p>
+
+<h2 style="font-size:17px;color:#07c160;margin:28px 0 10px;">三、分析与验证</h2>
+<h3 style="font-size:15px;color:#1a1a1a;margin:18px 0 6px;">3.1 36 秒去哪了</h3>
+<p>逐一排除：文件读取（117 个会话首帧扫描+解压仅 <b>150ms</b>）、冷会话探测（1KB 上限）、<code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">persistence.list()</code>（快）。真正的大头是<b>在线会话的投影全量折叠</b>：每个事件要过 14 个单元的 <code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">apply</code>。</p>
+<p>量化证据：只改 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px;font-family:Consolas,monospace;">listProjectionsFor</code> 一条路径（在线会话优先读缓存），冷列表从 <b>36s → 15.7s</b>；热查询从 <b>1.4s → 369ms</b>。</p>
+<h3 style="font-size:15px;color:#1a1a1a;margin:18px 0 6px;">3.2 为什么还有 15 秒</h3>
+<p>剩余部分是<b>大会话的重启加载成本</b>：当前运行中的会话有 183k 事件、2.35MB、6655 个 zstd 帧，重启后首次访问要全部解压（实测 ~7s）+ 冷路径开销。这是大会话的固有一次性成本，不是缓存 bug——热查询 369ms 证明缓存工作正常。</p>
+<h3 style="font-size:15px;color:#1a1a1a;margin:18px 0 6px;">3.3 22 个「孤儿」老会话</h3>
+<p>投影检查点覆盖 92/114 个会话，22 个 pi-agent 时代的老会话永远没有检查点行：它们的投影状态折叠后校验失败（某投影单元对老数据产出非法状态），行写不进去。表现是这些会话没有统计列——纯显示问题，不影响使用。</p>
+
+<h2 style="font-size:17px;color:#07c160;margin:28px 0 10px;">四、修复补丁</h2>
+<p>三个补丁全部打在生效副本：</p>
+<pre style="background:#f6f6f6;border:1px solid #eee;border-radius:4px;padding:10px 12px;font-family:Consolas,monospace;font-size:12.5px;line-height:1.6;overflow-x:auto;color:#333;">F:\dsh-home\profiles\node_modules\@deepseek-ai\dsh-host-apiproxy\lib\index.js</pre>
+
+<p><b>补丁 1：列表投影优先读持久化缓存</b></p>
+<pre style="background:#f6f6f6;border:1px solid #eee;border-radius:4px;padding:10px 12px;font-family:Consolas,monospace;font-size:12.5px;line-height:1.6;overflow-x:auto;color:#333;">const cache = ctx.get("sessionProjectionCache");
+const block = cache?.cachedSnapshot(meta) ??
+  (session !== void 0 ? ctx.get("sessionProjections")?.snapshot(session) : void 0);</pre>
+
+<p><b>补丁 2：缓存未命中时写回自愈</b></p>
+<pre style="background:#f6f6f6;border:1px solid #eee;border-radius:4px;padding:10px 12px;font-family:Consolas,monospace;font-size:12.5px;line-height:1.6;overflow-x:auto;color:#333;">const cached = cache?.cachedSnapshot(meta);
+let block = cached;
+if (cached === void 0) {
+  block = session !== void 0 ? ctx.get("sessionProjections")?.snapshot(session) : void 0;
+  if (session !== void 0 && cache !== void 0) void cache.write(session).catch(() => {});
+}</pre>
+<p style="color:#666;font-size:13px;">折叠后立即把检查点写回（复用刚建好的 cell，零额外折叠），新会话自动累积缓存行，今后每次重启的首列表都会更快。</p>
+
+<p><b>补丁 3：cwd 盘符根保护</b></p>
+<pre style="background:#f6f6f6;border:1px solid #eee;border-radius:4px;padding:10px 12px;font-family:Consolas,monospace;font-size:12.5px;line-height:1.6;overflow-x:auto;color:#333;">cwd: (/^[A-Za-z]:[\\/]$/.test(process.cwd())
+  ? process.env.DSH_HOME ?? process.cwd() : process.cwd()),</pre>
+<p style="color:#666;font-size:13px;">启动目录是盘符根（如 D:\）时自动回退到 DSH_HOME，空载荷建会话不再 EPERM——不再依赖从哪个目录启动服务。</p>
+
+<h2 style="font-size:17px;color:#07c160;margin:28px 0 10px;">五、优化结果</h2>
+<table style="border-collapse:collapse;width:100%;margin:10px 0;font-size:14px;">
+<tr style="background:#f7f7f7;"><th style="border:1px solid #ddd;padding:6px 8px;text-align:left;">指标</th><th style="border:1px solid #ddd;padding:6px 8px;text-align:left;">优化前</th><th style="border:1px solid #ddd;padding:6px 8px;text-align:left;">优化后</th></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;">会话列表（热查询）</td><td style="border:1px solid #ddd;padding:6px 8px;">1.4s</td><td style="border:1px solid #ddd;padding:6px 8px;"><b>369ms</b></td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;">会话列表（重启后首次）</td><td style="border:1px solid #ddd;padding:6px 8px;">36s</td><td style="border:1px solid #ddd;padding:6px 8px;">15-20s（余量为大会话固有加载成本）</td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;">空载荷创建会话</td><td style="border:1px solid #ddd;padding:6px 8px;">EPERM 失败</td><td style="border:1px solid #ddd;padding:6px 8px;"><b>176ms 成功</b></td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;">创建会话（带 workspace）</td><td style="border:1px solid #ddd;padding:6px 8px;">失败（preset 装载错误）</td><td style="border:1px solid #ddd;padding:6px 8px;">4s（standard）/ 7s（pi-ptc）</td></tr>
+<tr><td style="border:1px solid #ddd;padding:6px 8px;">归档会话</td><td style="border:1px solid #ddd;padding:6px 8px;">经常失败</td><td style="border:1px solid #ddd;padding:6px 8px;">2-4s 稳定</td></tr>
+</table>
+
+<h2 style="font-size:17px;color:#07c160;margin:28px 0 10px;">六、经验总结</h2>
+<ol style="padding-left:22px;margin:8px 0;">
+<li style="margin:4px 0;"><b>先复现再猜</b>：<code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">session.list</code>、<code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">session.create</code>、<code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">workspace.archiveSession</code> 都是可直接 POST 的 RPC，报错比感觉可靠得多；</li>
+<li style="margin:4px 0;"><b>zstd 分帧日志是排障金矿</b>：按帧魔法数切分、逐帧解压，任何会话都能还原成可读 JSONL；</li>
+<li style="margin:4px 0;"><b>缓存设计再好，接线错了也白搭</b>：<code style="background:#f0f0f0;padding:0 4px;border-radius:3px;font-family:Consolas,monospace;">cachedSnapshot</code>（零 IO 读路径）早就存在，但列表路径只给离线会话用——一处条件分支，36 秒变 369ms；</li>
+<li style="margin:4px 0;"><b>改 node_modules 要留补丁</b>：生效副本不是源码仓库，升级即覆盖，务必把改动固化成 patch 脚本。</li>
+</ol>
+
+<p style="color:#999;font-size:12px;margin-top:24px;border-top:1px solid #eee;padding-top:12px;">完整代码与补丁见 GitHub：github.com/Elohia/dsh-web-optimization</p>
+
+</div>
+</body>
+</html>

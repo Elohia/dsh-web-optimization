@@ -1,0 +1,9 @@
+--- a/F:\dsh-home\profiles\node_modules\@deepseek-ai\dsh-host-apiproxy\lib\index.js
++++ b/F:\dsh-home\profiles\node_modules\@deepseek-ai\dsh-host-apiproxy\lib\index.js
+@@ -5572,7 +5572,7 @@ var ApiProxyService = class extends Service {
+ 			defaultModelSelection: () => ctx.agentDefaultModel.currentSelection(),
+ 			saveDefaultModelSelection: (selection) => ctx.agentDefaultModel.saveSelection(selection),
+-			cwd: process.cwd(),
++			cwd: (/^[A-Za-z]:[\\/]$/.test(process.cwd()) ? process.env.DSH_HOME ?? process.cwd() : process.cwd()),
+ 			...config.nativeOpen === void 0 ? {} : { canOpenPath: () => config.nativeOpen },
+ 			...config.sessionExportCompressionLevel === void 0 ? {} : { sessionExportCompressionLevel: config.sessionExportCompressionLevel },
